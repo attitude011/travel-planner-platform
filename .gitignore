@@ -1,0 +1,26 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# SQLite databases & generated files
+*.db
+*.sqlite
+*.sqlite3
+*.pdf
+
+# Frontend / Node
+node_modules/
+dist/
+build/
+
+# IDE & macOS
+.idea/
+.vscode/
+.DS_Store
