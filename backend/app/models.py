@@ -58,6 +58,14 @@ class AddItineraryItemRequest(BaseModel):
     supplier_id: str = Field(min_length=1, max_length=128)
 
 
+class CreateBookingApiRequest(BaseModel):
+    itinerary_item_id: str
+    confirmed_terms: bool
+    expected_price_usd: str
+    expected_revision: str
+    idempotency_key: str | None = None
+
+
 # ---------- responses ----------
 
 
@@ -85,6 +93,22 @@ class ItineraryWarningOut(BaseModel):
     item_ids: list[str]
 
 
+class BookingOut(BaseModel):
+    id: str
+    trip_id: str
+    itinerary_item_id: str
+    offer_id: str
+    client_reference: str
+    idempotency_key: str
+    provider_booking_id: str | None
+    status: Literal["pending", "confirmed", "failed", "unknown"]
+    accepted_price_usd: str
+    accepted_revision: str
+    error_message: str | None
+    updated_at: str
+    next_step: str | None = None
+
+
 class BudgetSummaryOut(BaseModel):
     budget_usd: str
     confirmed_usd: str
@@ -110,6 +134,7 @@ class TripDetailOut(TripSummaryOut):
     members: list[MemberOut]
     itinerary: list[ItineraryItemOut]
     warnings: list[ItineraryWarningOut]
+    bookings: list[BookingOut]
     scheduling_rules_note: str
     budget_summary: BudgetSummaryOut
 
@@ -185,3 +210,18 @@ class ProviderSearchResponse(BaseModel):
     partial: bool
     warnings: list[ProviderWarning]
     searchedAt: str
+
+
+class ProviderBookingFailure(BaseModel):
+    code: str
+    message: str
+
+
+class ProviderBooking(BaseModel):
+    id: str
+    clientReference: str
+    offer: ProviderOffer
+    status: Literal["pending", "confirmed", "failed"]
+    createdAt: str
+    updatedAt: str
+    failure: ProviderBookingFailure | None = None

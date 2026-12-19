@@ -1,4 +1,4 @@
-"""Travel Planner API (port 8000). Step 2A: trips, roles, search proxy, itinerary, budget."""
+"""Travel Planner API (port 8000). Step 2B: trips, roles, search proxy, itinerary, budget, bookings."""
 
 import json
 import sqlite3
@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from pydantic import ValidationError
 
 from . import provider
@@ -16,13 +16,17 @@ from .db import get_conn, init_db, money
 from .models import (
     AddItineraryItemRequest,
     AddMemberRequest,
+    BookingOut,
     BudgetSummaryOut,
+    CreateBookingApiRequest,
     CreateTripRequest,
     ItineraryItemOut,
     ItineraryWarningOut,
     MemberOut,
     OfferOut,
     OfferSearchProxyRequest,
+    ProviderBooking,
+    ProviderOffer,
     ProviderSearchResponse,
     SearchProxyOut,
     SearchWarningOut,
@@ -195,10 +199,46 @@ def load_itinerary(conn: sqlite3.Connection, trip_id: str) -> list[ItineraryItem
     return sorted(items, key=item_start_key)
 
 
-def build_warnings(items: list[ItineraryItemOut]) -> list[ItineraryWarningOut]:
+def booking_row_to_out(row: sqlite3.Row, next_step: str | None = None) -> BookingOut:
+    return BookingOut(
+        id=row["id"],
+        trip_id=row["trip_id"],
+        itinerary_item_id=row["itinerary_item_id"],
+        offer_id=row["offer_id"],
+        client_reference=row["client_reference"],
+        idempotency_key=row["idempotency_key"],
+        provider_booking_id=row["provider_booking_id"],
+        status=row["status"],
+        accepted_price_usd=row["accepted_price_usd"],
+        accepted_revision=row["accepted_revision"],
+        error_message=row["error_message"],
+        updated_at=row["updated_at"],
+        next_step=next_step,
+    )
+
+
+def load_bookings(conn: sqlite3.Connection, trip_id: str) -> list[BookingOut]:
+    rows = conn.execute(
+        "SELECT * FROM bookings WHERE trip_id = ? ORDER BY updated_at, id", (trip_id,)
+    ).fetchall()
+    bookings: list[BookingOut] = []
+    for row in rows:
+        bookings.append(booking_row_to_out(row))
+    return bookings
+
+
+def build_warnings(
+    items: list[ItineraryItemOut], bookings: list[BookingOut]
+) -> list[ItineraryWarningOut]:
     warnings: list[ItineraryWarningOut] = []
     now = now_utc()
+    confirmed_item_ids: list[str] = []
+    for booking in bookings:
+        if booking.status == "confirmed":
+            confirmed_item_ids.append(booking.itinerary_item_id)
     for item in items:
+        if item.id in confirmed_item_ids:
+            continue
         if datetime.fromisoformat(item.valid_until) <= now:
             warnings.append(
                 ItineraryWarningOut(
@@ -261,6 +301,7 @@ def build_budget(
 def build_trip_detail(conn: sqlite3.Connection, trip_id: str, role: str) -> TripDetailOut:
     trip = conn.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone()
     items = load_itinerary(conn, trip_id)
+    bookings = load_bookings(conn, trip_id)
     return TripDetailOut(
         id=trip["id"],
         title=trip["title"],
@@ -273,7 +314,8 @@ def build_trip_detail(conn: sqlite3.Connection, trip_id: str, role: str) -> Trip
         created_at=trip["created_at"],
         members=load_members(conn, trip_id),
         itinerary=items,
-        warnings=build_warnings(items),
+        warnings=build_warnings(items, bookings),
+        bookings=bookings,
         scheduling_rules_note=SCHEDULING_RULES_NOTE,
         budget_summary=build_budget(conn, trip_id, trip["budget_usd"], items),
     )
@@ -567,3 +609,242 @@ def delete_itinerary_item(
     conn.execute("DELETE FROM itinerary_items WHERE id = ?", (item_id,))
     conn.commit()
     return build_trip_detail(conn, trip_id, role)
+
+
+# ---------- bookings ----------
+
+RECONCILE_NEXT_STEP = "Provider outcome unknown. Call POST /trips/{trip_id}/bookings/{booking_id}/reconcile."
+
+
+def offer_to_out(offer: ProviderOffer) -> OfferOut:
+    return OfferOut(
+        offer_id=offer.id,
+        supplier_id=offer.providerId,
+        category=offer.category,
+        title=offer.title,
+        description=offer.description,
+        destination=offer.destination,
+        origin=offer.origin,
+        start_at=offer.startsAt,
+        end_at=offer.endsAt,
+        travelers=offer.travelers,
+        price_usd=offer.price.amount,
+        offer_revision=offer.revision,
+        available=offer.available,
+        valid_until=offer.validUntil,
+        restrictions=offer.restrictions,
+    )
+
+
+def provider_error_message(body: dict[str, object], fallback: str) -> str:
+    return str(body.get("message", fallback))
+
+
+def update_booking_row(
+    conn: sqlite3.Connection,
+    booking_id: str,
+    status: str,
+    provider_booking_id: str | None,
+    error_message: str | None,
+) -> sqlite3.Row:
+    conn.execute(
+        "UPDATE bookings SET status = ?, provider_booking_id = ?, error_message = ?, "
+        "updated_at = ? WHERE id = ?",
+        (status, provider_booking_id, error_message, now_utc().isoformat(), booking_id),
+    )
+    conn.commit()
+    return conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+
+
+def check_fresh_offer(item: sqlite3.Row, request: CreateBookingApiRequest, expected_price: str) -> None:
+    """Re-reads the offer so the user only books terms they have actually seen."""
+    response = provider.get_offer(item["offer_id"])
+    if response.status_code != 200:
+        raise HTTPException(status_code=503, detail="Could not verify the offer with the provider")
+    try:
+        offer = ProviderOffer.model_validate(response.body)
+        valid_until = datetime.fromisoformat(offer.validUntil)
+    except (ValidationError, ValueError):
+        raise HTTPException(status_code=503, detail="The provider returned an unexpected offer")
+
+    if not offer.available:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "OFFER_UNAVAILABLE", "message": "This offer is no longer available."},
+        )
+    if (
+        offer.revision != request.expected_revision
+        or offer.price.amount != expected_price
+        or valid_until <= now_utc()
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "OFFER_CHANGED",
+                "message": "The offer changed since you reviewed it.",
+                "latest_offer": offer_to_out(offer).model_dump(mode="json"),
+            },
+        )
+
+
+@app.post("/trips/{trip_id}/bookings", response_model=BookingOut, status_code=201)
+def create_booking(
+    trip_id: str,
+    request: CreateBookingApiRequest,
+    response: Response,
+    user_id: str = Depends(get_current_user),
+    conn: sqlite3.Connection = Depends(get_db),
+) -> BookingOut:
+    require_role(conn, trip_id, user_id, EDIT_ROLES)
+    if not request.confirmed_terms:
+        raise HTTPException(status_code=400, detail="confirmed_terms must be true to book")
+    expected_price = money(parse_amount(request.expected_price_usd, "expected_price_usd"))
+    item = conn.execute(
+        "SELECT * FROM itinerary_items WHERE id = ? AND trip_id = ?",
+        (request.itinerary_item_id, trip_id),
+    ).fetchone()
+    if item is None:
+        raise HTTPException(status_code=404, detail="Itinerary item not found")
+
+    # Idempotency: the same key for the same item always maps to the same local row.
+    existing: sqlite3.Row | None = None
+    if request.idempotency_key is not None:
+        existing = conn.execute(
+            "SELECT * FROM bookings WHERE trip_id = ? AND itinerary_item_id = ? "
+            "AND idempotency_key = ?",
+            (trip_id, request.itinerary_item_id, request.idempotency_key),
+        ).fetchone()
+
+    is_replay = existing is not None
+    if existing is not None:
+        if existing["status"] == "confirmed":
+            response.status_code = 200
+            return booking_row_to_out(existing)
+        booking_id = existing["id"]
+        client_reference = existing["client_reference"]
+        idempotency_key = existing["idempotency_key"]
+        offer_revision = existing["accepted_revision"]
+        offer_price = existing["accepted_price_usd"]
+        conn.execute(
+            "UPDATE bookings SET status = 'pending', updated_at = ? WHERE id = ?",
+            (now_utc().isoformat(), booking_id),
+        )
+        conn.commit()
+    else:
+        blocking = conn.execute(
+            "SELECT id FROM bookings WHERE itinerary_item_id = ? "
+            "AND status IN ('confirmed', 'pending', 'unknown')",
+            (request.itinerary_item_id,),
+        ).fetchone()
+        if blocking is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="This item already has an active booking; reconcile or review it first",
+            )
+        check_fresh_offer(item, request, expected_price)
+
+        booking_id = "booking-" + uuid.uuid4().hex[:12]
+        client_reference = "ref-" + uuid.uuid4().hex[:16]
+        idempotency_key = request.idempotency_key or "key-" + uuid.uuid4().hex
+        offer_revision = request.expected_revision
+        offer_price = expected_price
+        # Saved before the provider call so a crash or timeout still leaves a trace to reconcile.
+        conn.execute(
+            "INSERT INTO bookings (id, trip_id, itinerary_item_id, offer_id, client_reference, "
+            "idempotency_key, provider_booking_id, status, accepted_price_usd, "
+            "accepted_revision, error_message, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, NULL, 'pending', ?, ?, NULL, ?)",
+            (
+                booking_id,
+                trip_id,
+                request.itinerary_item_id,
+                item["offer_id"],
+                client_reference,
+                idempotency_key,
+                offer_price,
+                offer_revision,
+                now_utc().isoformat(),
+            ),
+        )
+        conn.commit()
+
+    payload: dict[str, object] = {
+        "clientReference": client_reference,
+        "offerId": item["offer_id"],
+        "expectedOfferRevision": offer_revision,
+        "expectedPrice": {"amount": offer_price, "currency": "USD"},
+    }
+    provider_response = provider.create_booking(payload, idempotency_key)
+    status_code = provider_response.status_code
+    success_status = 201
+    if is_replay:
+        success_status = 200
+
+    if status_code == 200 or status_code == 201:
+        try:
+            provider_booking = ProviderBooking.model_validate(provider_response.body)
+        except ValidationError:
+            row = update_booking_row(
+                conn, booking_id, "unknown", None, "The provider returned an unexpected booking body"
+            )
+            response.status_code = 202
+            return booking_row_to_out(row, RECONCILE_NEXT_STEP)
+        error_message: str | None = None
+        if provider_booking.failure is not None:
+            error_message = provider_booking.failure.message
+        row = update_booking_row(
+            conn, booking_id, provider_booking.status, provider_booking.id, error_message
+        )
+        response.status_code = success_status
+        return booking_row_to_out(row)
+
+    if status_code == 400 or status_code == 404 or status_code == 409:
+        message = provider_error_message(provider_response.body, "The provider rejected the booking")
+        row = update_booking_row(conn, booking_id, "failed", None, message)
+        response.status_code = success_status
+        return booking_row_to_out(row)
+
+    message = provider_error_message(provider_response.body, "The provider did not answer")
+    row = update_booking_row(
+        conn, booking_id, "unknown", None, "Provider status " + str(status_code) + ": " + message
+    )
+    response.status_code = 202
+    return booking_row_to_out(row, RECONCILE_NEXT_STEP)
+
+
+@app.post("/trips/{trip_id}/bookings/{booking_id}/reconcile", response_model=BookingOut)
+def reconcile_booking(
+    trip_id: str,
+    booking_id: str,
+    user_id: str = Depends(get_current_user),
+    conn: sqlite3.Connection = Depends(get_db),
+) -> BookingOut:
+    require_role(conn, trip_id, user_id, EDIT_ROLES)
+    booking = conn.execute(
+        "SELECT * FROM bookings WHERE id = ? AND trip_id = ?", (booking_id, trip_id)
+    ).fetchone()
+    if booking is None:
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+    provider_response = provider.get_booking_by_reference(booking["client_reference"])
+    if provider_response.status_code == 200:
+        try:
+            provider_booking = ProviderBooking.model_validate(provider_response.body)
+        except ValidationError:
+            raise HTTPException(status_code=503, detail="The provider returned an unexpected body")
+        error_message: str | None = None
+        if provider_booking.failure is not None:
+            error_message = provider_booking.failure.message
+        row = update_booking_row(
+            conn, booking_id, provider_booking.status, provider_booking.id, error_message
+        )
+        return booking_row_to_out(row)
+
+    if provider_response.status_code == 404:
+        row = update_booking_row(
+            conn, booking_id, "failed", None, "No booking found at provider during reconciliation"
+        )
+        return booking_row_to_out(row)
+
+    # Status stays as it was (unknown/pending) so the user can retry reconciliation.
+    raise HTTPException(status_code=503, detail="The provider is unavailable; try reconciling again")
