@@ -3,8 +3,8 @@ import os
 import httpx
 from pydantic import BaseModel
 
-PROVIDER_BASE_URL: str = os.environ.get("PROVIDER_BASE_URL", "http://127.0.0.1:8001/v1")
-PROVIDER_TOKEN: str = os.environ.get("PROVIDER_TOKEN", "travel-demo-token")
+DEFAULT_PROVIDER_BASE_URL: str = "http://127.0.0.1:8001/v1"
+DEFAULT_PROVIDER_TOKEN: str = "travel-demo-token"
 PROVIDER_TIMEOUT_SECONDS: float = 5.0
 
 
@@ -19,12 +19,15 @@ def _request(
     payload: dict[str, object] | None = None,
     idempotency_key: str | None = None,
 ) -> ProviderResponse:
-    headers: dict[str, str] = {"Authorization": "Bearer " + PROVIDER_TOKEN}
+    # Read at call time so tests can override the environment.
+    base_url = os.environ.get("PROVIDER_BASE_URL", DEFAULT_PROVIDER_BASE_URL)
+    token = os.environ.get("PROVIDER_TOKEN", DEFAULT_PROVIDER_TOKEN)
+    headers: dict[str, str] = {"Authorization": "Bearer " + token}
     if idempotency_key is not None:
         headers["Idempotency-Key"] = idempotency_key
 
     try:
-        with httpx.Client(base_url=PROVIDER_BASE_URL, timeout=PROVIDER_TIMEOUT_SECONDS) as client:
+        with httpx.Client(base_url=base_url, timeout=PROVIDER_TIMEOUT_SECONDS) as client:
             response = client.request(method, path, json=payload, headers=headers)
     except httpx.TimeoutException as exc:
         return ProviderResponse(

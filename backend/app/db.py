@@ -2,7 +2,7 @@ import os
 import sqlite3
 from decimal import ROUND_HALF_UP, Decimal
 
-DB_PATH: str = os.environ.get("DB_PATH", "travel_planner.db")
+DEFAULT_DB_PATH: str = "travel_planner.db"
 
 SCHEMA_STATEMENTS: list[str] = [
     """
@@ -75,7 +75,8 @@ SCHEMA_STATEMENTS: list[str] = [
 
 
 def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    # Read at call time so tests can point DB_PATH at a temp file.
+    conn = sqlite3.connect(os.environ.get("DB_PATH", DEFAULT_DB_PATH))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
