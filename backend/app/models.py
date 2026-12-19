@@ -109,6 +109,16 @@ class BookingOut(BaseModel):
     next_step: str | None = None
 
 
+class DocumentOut(BaseModel):
+    id: str
+    trip_id: str
+    status: Literal["waiting", "in_progress", "complete", "failed"]
+    snapshot_version: int
+    error_message: str | None
+    created_at: str
+    download_url: str | None = None
+
+
 class BudgetSummaryOut(BaseModel):
     budget_usd: str
     confirmed_usd: str
@@ -135,6 +145,7 @@ class TripDetailOut(TripSummaryOut):
     itinerary: list[ItineraryItemOut]
     warnings: list[ItineraryWarningOut]
     bookings: list[BookingOut]
+    documents: list[DocumentOut]
     scheduling_rules_note: str
     budget_summary: BudgetSummaryOut
 

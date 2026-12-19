@@ -1,6 +1,7 @@
-"""Travel Planner API (port 8000). Step 2B: trips, roles, search proxy, itinerary, budget, bookings."""
+"""Travel Planner API (port 8000). Step 2C: trips, roles, search proxy, itinerary, budget, bookings, documents."""
 
 import json
+import os
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -8,7 +9,8 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi.responses import FileResponse
 from pydantic import ValidationError
 
 from . import provider
@@ -19,6 +21,7 @@ from .models import (
     BookingOut,
     BudgetSummaryOut,
     CreateBookingApiRequest,
+    DocumentOut,
     CreateTripRequest,
     ItineraryItemOut,
     ItineraryWarningOut,
@@ -227,6 +230,31 @@ def load_bookings(conn: sqlite3.Connection, trip_id: str) -> list[BookingOut]:
     return bookings
 
 
+def document_row_to_out(row: sqlite3.Row) -> DocumentOut:
+    download_url: str | None = None
+    if row["status"] == "complete":
+        download_url = "/trips/" + row["trip_id"] + "/documents/" + row["id"] + "/download"
+    return DocumentOut(
+        id=row["id"],
+        trip_id=row["trip_id"],
+        status=row["status"],
+        snapshot_version=row["snapshot_version"],
+        error_message=row["error_message"],
+        created_at=row["created_at"],
+        download_url=download_url,
+    )
+
+
+def load_documents(conn: sqlite3.Connection, trip_id: str) -> list[DocumentOut]:
+    rows = conn.execute(
+        "SELECT * FROM documents WHERE trip_id = ? ORDER BY created_at, id", (trip_id,)
+    ).fetchall()
+    documents: list[DocumentOut] = []
+    for row in rows:
+        documents.append(document_row_to_out(row))
+    return documents
+
+
 def build_warnings(
     items: list[ItineraryItemOut], bookings: list[BookingOut]
 ) -> list[ItineraryWarningOut]:
@@ -302,6 +330,7 @@ def build_trip_detail(conn: sqlite3.Connection, trip_id: str, role: str) -> Trip
     trip = conn.execute("SELECT * FROM trips WHERE id = ?", (trip_id,)).fetchone()
     items = load_itinerary(conn, trip_id)
     bookings = load_bookings(conn, trip_id)
+    documents = load_documents(conn, trip_id)
     return TripDetailOut(
         id=trip["id"],
         title=trip["title"],
@@ -316,6 +345,7 @@ def build_trip_detail(conn: sqlite3.Connection, trip_id: str, role: str) -> Trip
         itinerary=items,
         warnings=build_warnings(items, bookings),
         bookings=bookings,
+        documents=documents,
         scheduling_rules_note=SCHEDULING_RULES_NOTE,
         budget_summary=build_budget(conn, trip_id, trip["budget_usd"], items),
     )
@@ -848,3 +878,203 @@ def reconcile_booking(
 
     # Status stays as it was (unknown/pending) so the user can retry reconciliation.
     raise HTTPException(status_code=503, detail="The provider is unavailable; try reconciling again")
+
+
+# ---------- documents ----------
+
+MISSING_FILE_MESSAGE = "Document file is missing on disk"
+
+
+def get_docs_dir() -> str:
+    # Read at call time so tests can point DOCS_DIR at a temp directory.
+    return os.environ.get("DOCS_DIR", "generated_docs")
+
+
+def render_trip_markdown(snapshot: TripDetailOut) -> str:
+    lines: list[str] = []
+    lines.append("# " + snapshot.title)
+    lines.append("")
+    lines.append("- Destinations: " + ", ".join(snapshot.destinations))
+    lines.append("- Dates: " + snapshot.start_date + " to " + snapshot.end_date)
+    lines.append("- Snapshot version: " + str(snapshot.version))
+    lines.append("")
+
+    lines.append("## Members")
+    for member in snapshot.members:
+        lines.append("- " + member.user_id + " (" + member.role + ")")
+    lines.append("")
+
+    budget = snapshot.budget_summary
+    lines.append("## Budget (USD)")
+    lines.append("- Budget: $" + budget.budget_usd)
+    lines.append("- Confirmed: $" + budget.confirmed_usd)
+    lines.append("- Estimated: $" + budget.estimated_usd)
+    lines.append("- Total planned: $" + budget.total_planned_usd)
+    lines.append("- Remaining: $" + budget.remaining_usd)
+    lines.append("- " + budget.rounding_rule)
+    lines.append("")
+
+    lines.append("## Itinerary")
+    if len(snapshot.itinerary) == 0:
+        lines.append("No itinerary items.")
+    for item in snapshot.itinerary:
+        lines.append(
+            "- " + item.title + " [" + item.category + "], " + item.start_at + " to "
+            + item.end_at + ", $" + item.price_usd + " (quote valid until " + item.valid_until + ")"
+        )
+    lines.append("")
+
+    lines.append("## Warnings")
+    if len(snapshot.warnings) == 0:
+        lines.append("No warnings.")
+    for warning in snapshot.warnings:
+        lines.append("- " + warning.warning_type + ": " + warning.message)
+    lines.append("")
+
+    lines.append("## Bookings")
+    if len(snapshot.bookings) == 0:
+        lines.append("No bookings.")
+    for booking in snapshot.bookings:
+        line = (
+            "- " + booking.itinerary_item_id + ": " + booking.status + ", $"
+            + booking.accepted_price_usd + ", reference " + booking.client_reference
+        )
+        if booking.provider_booking_id is not None:
+            line += ", provider booking " + booking.provider_booking_id
+        if booking.error_message is not None:
+            line += ", note: " + booking.error_message
+        lines.append(line)
+    lines.append("")
+    return "\n".join(lines)
+
+
+def set_document_state(
+    conn: sqlite3.Connection,
+    doc_id: str,
+    status: str,
+    file_path: str | None,
+    error_message: str | None,
+) -> None:
+    conn.execute(
+        "UPDATE documents SET status = ?, file_path = ?, error_message = ? WHERE id = ?",
+        (status, file_path, error_message, doc_id),
+    )
+    conn.commit()
+
+
+def generate_document_worker(doc_id: str, snapshot: TripDetailOut, docs_dir: str) -> None:
+    # Runs after the response is sent, so it needs its own connection.
+    conn = get_conn()
+    try:
+        try:
+            set_document_state(conn, doc_id, "in_progress", None, None)
+            os.makedirs(docs_dir, exist_ok=True)
+            final_path = os.path.join(docs_dir, doc_id + ".md")
+            temp_path = final_path + ".tmp"
+            with open(temp_path, "w", encoding="utf-8") as handle:
+                handle.write(render_trip_markdown(snapshot))
+            # Atomic rename: a reader never sees a half-written file.
+            os.replace(temp_path, final_path)
+            set_document_state(conn, doc_id, "complete", final_path, None)
+        except Exception as exc:
+            set_document_state(conn, doc_id, "failed", None, str(exc))
+    finally:
+        conn.close()
+
+
+def load_document_row(conn: sqlite3.Connection, trip_id: str, doc_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM documents WHERE id = ? AND trip_id = ?", (doc_id, trip_id)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return row
+
+
+def document_file_missing(row: sqlite3.Row) -> bool:
+    if row["status"] != "complete":
+        return False
+    return row["file_path"] is None or not os.path.isfile(row["file_path"])
+
+
+@app.post("/trips/{trip_id}/documents", response_model=DocumentOut, status_code=202)
+def create_document(
+    trip_id: str,
+    background_tasks: BackgroundTasks,
+    user_id: str = Depends(get_current_user),
+    conn: sqlite3.Connection = Depends(get_db),
+) -> DocumentOut:
+    role = require_role(conn, trip_id, user_id, EDIT_ROLES)
+    snapshot = build_trip_detail(conn, trip_id, role)
+    doc_id = "doc-" + uuid.uuid4().hex[:12]
+    conn.execute(
+        "INSERT INTO documents (id, trip_id, status, file_path, snapshot_version, "
+        "error_message, created_at) VALUES (?, ?, 'waiting', NULL, ?, NULL, ?)",
+        (doc_id, trip_id, snapshot.version, now_utc().isoformat()),
+    )
+    conn.commit()
+    background_tasks.add_task(generate_document_worker, doc_id, snapshot, get_docs_dir())
+    return document_row_to_out(load_document_row(conn, trip_id, doc_id))
+
+
+@app.get("/trips/{trip_id}/documents/{doc_id}", response_model=DocumentOut)
+def get_document(
+    trip_id: str,
+    doc_id: str,
+    user_id: str = Depends(get_current_user),
+    conn: sqlite3.Connection = Depends(get_db),
+) -> DocumentOut:
+    require_role(conn, trip_id, user_id, ALL_ROLES)
+    row = load_document_row(conn, trip_id, doc_id)
+    if document_file_missing(row):
+        set_document_state(conn, doc_id, "failed", None, MISSING_FILE_MESSAGE)
+        row = load_document_row(conn, trip_id, doc_id)
+    return document_row_to_out(row)
+
+
+@app.get("/trips/{trip_id}/documents/{doc_id}/download")
+def download_document(
+    trip_id: str,
+    doc_id: str,
+    user_id: str = Depends(get_current_user),
+    conn: sqlite3.Connection = Depends(get_db),
+) -> FileResponse:
+    require_role(conn, trip_id, user_id, ALL_ROLES)
+    row = load_document_row(conn, trip_id, doc_id)
+    if document_file_missing(row):
+        set_document_state(conn, doc_id, "failed", None, MISSING_FILE_MESSAGE)
+        raise HTTPException(status_code=409, detail=MISSING_FILE_MESSAGE)
+    if row["status"] != "complete":
+        raise HTTPException(
+            status_code=409, detail="Document is not ready; current status: " + row["status"]
+        )
+    return FileResponse(
+        path=row["file_path"],
+        media_type="text/markdown; charset=utf-8",
+        filename=trip_id + "-" + doc_id + ".md",
+    )
+
+
+@app.post("/trips/{trip_id}/documents/{doc_id}/retry", response_model=DocumentOut, status_code=202)
+def retry_document(
+    trip_id: str,
+    doc_id: str,
+    background_tasks: BackgroundTasks,
+    user_id: str = Depends(get_current_user),
+    conn: sqlite3.Connection = Depends(get_db),
+) -> DocumentOut:
+    role = require_role(conn, trip_id, user_id, EDIT_ROLES)
+    row = load_document_row(conn, trip_id, doc_id)
+    if row["status"] != "failed":
+        raise HTTPException(
+            status_code=409, detail="Only failed documents can be retried; status: " + row["status"]
+        )
+    snapshot = build_trip_detail(conn, trip_id, role)
+    conn.execute(
+        "UPDATE documents SET status = 'waiting', file_path = NULL, snapshot_version = ?, "
+        "error_message = NULL WHERE id = ?",
+        (snapshot.version, doc_id),
+    )
+    conn.commit()
+    background_tasks.add_task(generate_document_worker, doc_id, snapshot, get_docs_dir())
+    return document_row_to_out(load_document_row(conn, trip_id, doc_id))
