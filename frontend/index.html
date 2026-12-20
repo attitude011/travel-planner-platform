@@ -77,6 +77,15 @@
       <div id="searchInfo" class="muted"></div>
       <div id="offers"></div>
     </section>
+    <section>
+      <h2>Ask Assistant (Read-Only MCP)</h2>
+      <form id="askAssistant" class="row">
+        <input name="question" placeholder="Ask about this trip" maxlength="500" required>
+        <select name="category"><option value="">auto</option><option>accommodation</option><option>transport</option><option>activity</option></select>
+        <button>Ask</button>
+      </form>
+      <div id="assistantOut"></div>
+    </section>
     <section><h2>Itinerary</h2><div id="itinerary"></div></section>
     <section><h2>Bookings</h2><div id="bookings"></div></section>
     <section>
@@ -177,6 +186,7 @@ async function openTrip(id) {
 }
 
 function setTrip(t) {
+  if (!trip || trip.id !== t.id) $("assistantOut").replaceChildren();
   trip = t;
   renderTrip();
 }
@@ -371,6 +381,21 @@ async function downloadDoc(docId) {
   banner("ok", "200 OK downloaded " + a.download);
 }
 
+async function askAssistant(form) {
+  const body = { question: form.question.value };
+  if (form.category.value !== "") body.category = form.category.value;
+  const r = await api("POST", "/trips/" + trip.id + "/assistant", body);
+  if (!ok(r)) return;
+  const out = $("assistantOut");
+  out.replaceChildren();
+  out.appendChild(el("div", "mode: " + r.data.mode, "muted"));
+  const answer = el("div", r.data.answer);
+  answer.style.whiteSpace = "pre-wrap";
+  out.appendChild(answer);
+  for (const w of r.data.warnings) out.appendChild(el("div", w, "warn"));
+  for (const c of r.data.tools_called) out.appendChild(el("div", c.tool + " (" + (c.ok ? "ok" : "failed") + "): " + c.summary, "muted"));
+}
+
 function onSubmit(id, handler) {
   $(id).addEventListener("submit", (e) => { e.preventDefault(); handler(e.target); });
 }
@@ -384,6 +409,7 @@ $("refreshDoc").onclick = () => openTrip(trip.id);
 onSubmit("createTrip", createTrip);
 onSubmit("addMember", addMember);
 onSubmit("searchOffers", searchOffers);
+onSubmit("askAssistant", askAssistant);
 </script>
 </body>
 </html>

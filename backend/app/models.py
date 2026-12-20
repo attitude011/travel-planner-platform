@@ -236,3 +236,31 @@ class ProviderBooking(BaseModel):
     createdAt: str
     updatedAt: str
     failure: ProviderBookingFailure | None = None
+
+
+# ---------- assistant ----------
+
+
+class AssistantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=500)
+    category: Literal["accommodation", "transport", "activity"] | None = None
+
+
+class AssistantToolCallOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tool: str
+    ok: bool
+    summary: str
+
+
+class AssistantResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    answer: str
+    mode: Literal["deterministic", "llm"]
+    read_only: bool = True
+    tools_called: list[AssistantToolCallOut]
+    warnings: list[str]

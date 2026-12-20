@@ -9,16 +9,19 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import ValidationError
 
 from . import provider
+from .assistant import ask_assistant
 from .db import get_conn, init_db, money
 from .models import (
     AddItineraryItemRequest,
     AddMemberRequest,
+    AssistantRequest,
+    AssistantResponse,
     BookingOut,
     BudgetSummaryOut,
     CreateBookingApiRequest,
@@ -509,6 +512,22 @@ def to_search_failure(code: str, message: str) -> SearchProxyOut:
         searched_at=now_utc().isoformat(),
         price_notice=PRICE_NOTICE,
     )
+
+
+@app.post("/trips/{trip_id}/assistant", response_model=AssistantResponse)
+async def trip_assistant(
+    trip_id: str,
+    request: AssistantRequest,
+    http_request: Request,
+    user_id: str = Depends(get_current_user),
+) -> AssistantResponse:
+    # Check membership first and close the connection before awaiting the loopback MCP calls.
+    conn = get_conn()
+    try:
+        require_role(conn, trip_id, user_id, ALL_ROLES)
+    finally:
+        conn.close()
+    return await ask_assistant(trip_id, user_id, request, str(http_request.base_url).rstrip("/"))
 
 
 @app.post("/trips/{trip_id}/offers/search", response_model=SearchProxyOut)
