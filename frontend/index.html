@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Travel Planner Demo</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f4f5f7; color: #222; }
+  header { background: #1f2d3d; color: #fff; padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  header label { font-size: 13px; display: flex; gap: 6px; align-items: center; }
+  main { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px; }
+  section { background: #fff; border: 1px solid #d8dce1; border-radius: 6px; padding: 12px; margin-bottom: 16px; }
+  h2 { margin: 0 0 8px; font-size: 16px; } h3 { margin: 12px 0 6px; font-size: 14px; }
+  input, select, button { font: inherit; padding: 4px 6px; }
+  button { cursor: pointer; }
+  form { display: grid; gap: 6px; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .card { border: 1px solid #d8dce1; border-radius: 4px; padding: 8px; margin: 6px 0; font-size: 14px; }
+  .card.sel { border-color: #2563eb; background: #eef4ff; cursor: default; }
+  .trip { cursor: pointer; }
+  .muted { color: #666; font-size: 12px; }
+  .warn { background: #fff4d6; border: 1px solid #e6c36a; padding: 4px 8px; margin: 4px 0; font-size: 13px; }
+  #banner { width: 100%; padding: 6px 10px; border-radius: 4px; font-size: 13px; white-space: pre-wrap; background: #374151; }
+  #banner.ok { background: #166534; } #banner.err { background: #991b1b; } #banner.info { background: #92400e; }
+  table { border-collapse: collapse; } td { padding: 2px 12px 2px 0; font-size: 14px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <label>API Base URL <input id="baseUrl" size="26" value="http://127.0.0.1:8000"></label>
+  <label>Active User
+    <select id="userSelect">
+      <option>olivia</option><option>eddie</option><option>vera</option><option>sam</option><option value="">custom…</option>
+    </select>
+    <input id="userCustom" class="hidden" placeholder="user id">
+  </label>
+  <button id="loadTrips">Load Trips</button>
+  <div id="banner">Ready.</div>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>Create Trip</h2>
+      <form id="createTrip">
+        <input name="title" placeholder="Title" required>
+        <input name="destinations" placeholder="Destinations (comma-separated)" required>
+        <div class="row">Start <input type="date" name="start_date" required> End <input type="date" name="end_date" required></div>
+        <input name="budget_usd" placeholder="Budget USD (e.g. 2500.00)" required>
+        <button>Create Trip</button>
+      </form>
+    </section>
+    <section><h2>My Trips</h2><div id="tripList" class="muted">Click "Load Trips".</div></section>
+  </div>
+  <div id="workspace" class="hidden">
+    <section>
+      <h2 id="tripTitle"></h2>
+      <div id="tripMeta"></div>
+      <div id="members"></div>
+      <form id="addMember" class="row">
+        <input name="user_id" placeholder="user_id" required>
+        <select name="role"><option>editor</option><option>viewer</option></select>
+        <button>Add Member</button>
+      </form>
+    </section>
+    <section><h2>Budget Summary</h2><div id="budget"></div><h3>Warnings</h3><div id="warnings"></div></section>
+    <section>
+      <h2>Search Offers</h2>
+      <form id="searchOffers" class="row">
+        <select name="category"><option>accommodation</option><option>transport</option><option>activity</option></select>
+        <input name="destination" placeholder="Destination" required>
+        <input name="origin" placeholder="Origin (optional)">
+        <input type="date" name="startsOn" required>
+        <input type="date" name="endsOn" required>
+        <input type="number" name="travelers" value="1" min="1" max="20" style="width:60px">
+        <button>Search</button>
+      </form>
+      <div id="searchInfo" class="muted"></div>
+      <div id="offers"></div>
+    </section>
+    <section><h2>Itinerary</h2><div id="itinerary"></div></section>
+    <section><h2>Bookings</h2><div id="bookings"></div></section>
+    <section>
+      <h2>Documents</h2>
+      <div class="row"><button id="genDoc">Generate Snapshot (.md)</button><button id="refreshDoc">Refresh</button></div>
+      <div id="documents"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let trip = null;
+const bookingKeys = {}; // one idempotency key per itinerary item so a retried click replays safely
+
+function userId() { return $("userSelect").value || $("userCustom").value.trim(); }
+function baseUrl() { return $("baseUrl").value.replace(/\/+$/, ""); }
+
+function banner(kind, text) {
+  $("banner").className = kind;
+  $("banner").textContent = text;
+}
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text !== undefined && text !== null) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+function button(label, onClick) {
+  const b = el("button", label);
+  b.type = "button";
+  b.onclick = onClick;
+  return b;
+}
+
+function describeError(status, data) {
+  const d = data && data.detail !== undefined ? data.detail : data;
+  if (d && typeof d === "object" && !Array.isArray(d)) {
+    let text = status + " " + (d.code || "") + ": " + (d.message || "");
+    if (d.current_version !== undefined) text += "\nCurrent version: " + d.current_version + " (reload and retry)";
+    if (d.latest_offer) text += "\nLatest offer: " + d.latest_offer.price_usd + " USD, revision " + d.latest_offer.offer_revision;
+    return text;
+  }
+  return status + ": " + (typeof d === "string" ? d : JSON.stringify(d));
+}
+
+// Returns {status, data}; throws only on network failure. Shows the banner for non-2xx and 202.
+async function api(method, path, body) {
+  const headers = { "X-User-Id": userId() };
+  const options = { method, headers };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(baseUrl() + path, options);
+  } catch (e) {
+    banner("err", "Network error: " + e.message);
+    return { status: 0, data: null };
+  }
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = text; }
+  if (!res.ok) {
+    banner("err", describeError(res.status, data));
+  } else if (res.status === 202 && data && data.next_step) {
+    banner("info", "202 Accepted (booking state unknown). Next step: " + data.next_step + "\nUse Reconcile on the booking.");
+  } else {
+    banner("ok", res.status + " OK " + method + " " + path);
+  }
+  return { status: res.status, data };
+}
+
+function ok(r) { return r.status >= 200 && r.status < 300; }
+
+async function loadTrips() {
+  const r = await api("GET", "/trips");
+  if (!ok(r)) return;
+  const list = $("tripList");
+  list.replaceChildren();
+  if (r.data.length === 0) list.textContent = "No trips.";
+  for (const t of r.data) {
+    const card = el("div", null, "card trip" + (trip && trip.id === t.id ? " sel" : ""));
+    card.appendChild(el("b", t.title));
+    card.appendChild(el("div", t.start_date + " → " + t.end_date + " · v" + t.version + " · " + t.your_role, "muted"));
+    card.onclick = () => openTrip(t.id);
+    list.appendChild(card);
+  }
+}
+
+async function openTrip(id) {
+  const r = await api("GET", "/trips/" + id);
+  if (!ok(r)) return;
+  setTrip(r.data);
+}
+
+function setTrip(t) {
+  trip = t;
+  renderTrip();
+}
+
+function renderTrip() {
+  $("workspace").classList.remove("hidden");
+  $("tripTitle").textContent = trip.title + " (" + trip.destinations.join(", ") + ")";
+  $("tripMeta").textContent = "version " + trip.version + " · your_role " + trip.your_role + " · " + trip.start_date + " → " + trip.end_date;
+  $("members").textContent = "Members: " + trip.members.map((m) => m.user_id + " (" + m.role + ")").join(", ");
+
+  const budget = $("budget");
+  budget.replaceChildren();
+  const table = el("table");
+  const b = trip.budget_summary;
+  for (const key of ["budget_usd", "confirmed_usd", "estimated_usd", "total_planned_usd", "remaining_usd", "rounding_rule"]) {
+    const tr = el("tr");
+    tr.appendChild(el("td", key, "muted"));
+    tr.appendChild(el("td", b[key]));
+    table.appendChild(tr);
+  }
+  budget.appendChild(table);
+
+  const warnings = $("warnings");
+  warnings.replaceChildren();
+  if (trip.warnings.length === 0) warnings.textContent = "None.";
+  for (const w of trip.warnings) warnings.appendChild(el("div", w.warning_type + ": " + w.message, "warn"));
+
+  renderItinerary();
+  renderBookings();
+  renderDocuments();
+}
+
+function renderItinerary() {
+  const box = $("itinerary");
+  box.replaceChildren();
+  if (trip.itinerary.length === 0) box.textContent = "Empty.";
+  for (const item of trip.itinerary) {
+    const card = el("div", null, "card");
+    card.appendChild(el("b", item.title));
+    card.appendChild(el("div", item.category + " · " + item.start_at + " → " + item.end_at + " · " + item.price_usd + " USD", "muted"));
+    const row = el("div", null, "row");
+    const confirm = el("input");
+    confirm.type = "checkbox";
+    const label = el("label");
+    label.appendChild(confirm);
+    label.appendChild(document.createTextNode(" I confirm price & terms"));
+    row.appendChild(label);
+    row.appendChild(button("Book", () => bookItem(item, confirm.checked)));
+    row.appendChild(button("Remove", () => removeItem(item.id)));
+    card.appendChild(row);
+    box.appendChild(card);
+  }
+}
+
+function renderBookings() {
+  const box = $("bookings");
+  box.replaceChildren();
+  if (trip.bookings.length === 0) box.textContent = "None.";
+  for (const bk of trip.bookings) {
+    const card = el("div", null, "card");
+    card.appendChild(el("b", bk.status + " · " + bk.accepted_price_usd + " USD"));
+    card.appendChild(el("div", "client_reference: " + bk.client_reference, "muted"));
+    card.appendChild(el("div", "provider_booking_id: " + (bk.provider_booking_id || "—"), "muted"));
+    if (bk.error_message) card.appendChild(el("div", "error: " + bk.error_message, "warn"));
+    if (bk.status === "unknown" || bk.status === "pending") {
+      card.appendChild(button("Reconcile", () => reconcile(bk.id)));
+    }
+    box.appendChild(card);
+  }
+}
+
+function renderDocuments() {
+  const box = $("documents");
+  box.replaceChildren();
+  if (trip.documents.length === 0) box.textContent = "None.";
+  for (const doc of trip.documents) {
+    const card = el("div", null, "card");
+    card.appendChild(el("b", doc.id + " · " + doc.status));
+    card.appendChild(el("div", "snapshot_version: " + doc.snapshot_version, "muted"));
+    if (doc.error_message) card.appendChild(el("div", "error: " + doc.error_message, "warn"));
+    const row = el("div", null, "row");
+    row.appendChild(button("Download .md", () => downloadDoc(doc.id)));
+    if (doc.status === "failed") row.appendChild(button("Retry", () => retryDoc(doc.id)));
+    card.appendChild(row);
+    box.appendChild(card);
+  }
+}
+
+async function createTrip(form) {
+  const f = new FormData(form);
+  const destinations = f.get("destinations").split(",").map((s) => s.trim()).filter((s) => s !== "");
+  const r = await api("POST", "/trips", {
+    title: f.get("title"), destinations, start_date: f.get("start_date"),
+    end_date: f.get("end_date"), budget_usd: f.get("budget_usd"),
+  });
+  if (!ok(r)) return;
+  form.reset();
+  setTrip(r.data);
+  loadTrips();
+}
+
+async function addMember(form) {
+  const f = new FormData(form);
+  const r = await api("POST", "/trips/" + trip.id + "/members", { user_id: f.get("user_id"), role: f.get("role") });
+  if (ok(r)) { form.reset(); openTrip(trip.id); }
+}
+
+async function searchOffers(form) {
+  const f = new FormData(form);
+  const body = {
+    category: f.get("category"), destination: f.get("destination"),
+    startsOn: f.get("startsOn"), endsOn: f.get("endsOn"), travelers: Number(f.get("travelers")),
+  };
+  const origin = f.get("origin").trim();
+  if (origin !== "") body.origin = origin;
+  const r = await api("POST", "/trips/" + trip.id + "/offers/search", body);
+  if (!ok(r)) return;
+  const info = $("searchInfo");
+  info.replaceChildren();
+  info.appendChild(el("div", "search_status: " + r.data.search_status));
+  info.appendChild(el("div", "price_notice: " + r.data.price_notice));
+  for (const w of r.data.warnings) info.appendChild(el("div", w.provider_id + " " + w.code + ": " + w.message, "warn"));
+  const box = $("offers");
+  box.replaceChildren();
+  for (const o of r.data.offers) {
+    const card = el("div", null, "card");
+    card.appendChild(el("b", o.title + " — " + o.price_usd + " USD"));
+    card.appendChild(el("div", o.category + " · " + o.start_at + " → " + o.end_at + " · valid until " + o.valid_until + (o.available ? "" : " · UNAVAILABLE"), "muted"));
+    if (o.restrictions.length > 0) card.appendChild(el("div", "Restrictions: " + o.restrictions.join("; "), "muted"));
+    const add = button("Add to Itinerary", () => addToItinerary(o));
+    add.disabled = !o.available;
+    card.appendChild(add);
+    box.appendChild(card);
+  }
+}
+
+async function addToItinerary(o) {
+  const r = await api("POST", "/trips/" + trip.id + "/itinerary", {
+    expected_version: trip.version, offer_id: o.offer_id, category: o.category, title: o.title,
+    start_at: o.start_at, end_at: o.end_at, price_usd: o.price_usd,
+    offer_revision: o.offer_revision, valid_until: o.valid_until, supplier_id: o.supplier_id,
+  });
+  if (ok(r)) setTrip(r.data);
+}
+
+async function removeItem(itemId) {
+  const r = await api("DELETE", "/trips/" + trip.id + "/itinerary/" + itemId + "?expected_version=" + trip.version);
+  if (ok(r)) setTrip(r.data);
+}
+
+async function bookItem(item, confirmed) {
+  if (!confirmed) { banner("err", "Tick \"I confirm price & terms\" before booking."); return; }
+  if (!bookingKeys[item.id]) bookingKeys[item.id] = crypto.randomUUID();
+  const r = await api("POST", "/trips/" + trip.id + "/bookings", {
+    itinerary_item_id: item.id, confirmed_terms: true, expected_price_usd: item.price_usd,
+    expected_revision: item.offer_revision, idempotency_key: bookingKeys[item.id],
+  });
+  if (ok(r)) openTrip(trip.id);
+}
+
+async function reconcile(bookingId) {
+  const r = await api("POST", "/trips/" + trip.id + "/bookings/" + bookingId + "/reconcile");
+  if (ok(r)) openTrip(trip.id);
+}
+
+async function generateDoc() {
+  const r = await api("POST", "/trips/" + trip.id + "/documents");
+  if (ok(r)) openTrip(trip.id);
+}
+
+async function retryDoc(docId) {
+  const r = await api("POST", "/trips/" + trip.id + "/documents/" + docId + "/retry");
+  if (ok(r)) openTrip(trip.id);
+}
+
+async function downloadDoc(docId) {
+  const res = await fetch(baseUrl() + "/trips/" + trip.id + "/documents/" + docId + "/download", {
+    headers: { "X-User-Id": userId() },
+  });
+  if (!res.ok) {
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = await res.text(); }
+    banner("err", describeError(res.status, data));
+    return;
+  }
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = trip.id + "-" + docId + ".md";
+  a.click();
+  URL.revokeObjectURL(url);
+  banner("ok", "200 OK downloaded " + a.download);
+}
+
+function onSubmit(id, handler) {
+  $(id).addEventListener("submit", (e) => { e.preventDefault(); handler(e.target); });
+}
+
+$("userSelect").onchange = () => {
+  $("userCustom").classList.toggle("hidden", $("userSelect").value !== "");
+};
+$("loadTrips").onclick = loadTrips;
+$("genDoc").onclick = generateDoc;
+$("refreshDoc").onclick = () => openTrip(trip.id);
+onSubmit("createTrip", createTrip);
+onSubmit("addMember", addMember);
+onSubmit("searchOffers", searchOffers);
+</script>
+</body>
+</html>
