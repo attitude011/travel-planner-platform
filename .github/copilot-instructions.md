@@ -6,7 +6,7 @@
 - All version control operations are strictly manual and handled exclusively by the developer.
 
 ## Tech Stack
-- **Language & Runtime:** Python 3.12+ for `mock-provider`, `backend`, and `mcp-server`; React (Vite + TypeScript) for `frontend`.
+- **Language & Runtime:** Python 3.12+ for `mock-provider`, `backend`, and `mcp-server`; lightweight single-page HTML + vanilla JavaScript UI in `frontend/` (no build step).
 - **Web Framework:** FastAPI + Pydantic v2 + Uvicorn.
 - **Database:** Python built-in `sqlite3` (persisted to disk) with explicit parameterized SQL queries (`?` placeholders) and `sqlite3.Row` named column access. Do NOT use SQLAlchemy, ORMs, or Alembic.
 - **HTTP Client:** Synchronous `httpx.Client` for backend-to-mock communication.
@@ -26,10 +26,10 @@
 
 ## Architecture Boundaries
 - `contracts/openAPI.json`: Source of truth for the Mock Provider HTTP contract. Never modify this file.
-- `mock-provider/`: Standalone FastAPI service (port 8001) strictly implementing `contracts/openAPI.json` with persistent SQLite storage for bookings and idempotency keys, plus controlled fault-injection hooks for recovery testing.
-- `backend/`: Main FastAPI service (port 8000) handling trips, role-based access control, optimistic locking, resilient booking orchestration with unknown-state recovery, and async PDF generation.
+- `mock-provider/`: Standalone FastAPI service (port 8001) strictly implementing `contracts/openAPI.json` with in-memory storage for offers, bookings, and idempotency keys (resettable via `/control/reset`), plus controlled fault-injection hooks for recovery testing.
+- `backend/`: Main FastAPI service (port 8000) handling trips, role-based access control, optimistic locking, resilient booking orchestration with unknown-state recovery, and background trip document generation (Markdown snapshots persisted to disk).
 - `mcp-server/`: Read-only MCP tools exposing trip/booking state to the assistant.
-- `frontend/`: Lightweight React UI consuming `backend/`.
+- `frontend/`: Lightweight single-page HTML + vanilla JavaScript UI (no build step) consuming `backend/`.
 
 ## Strict Engineering Standards
 - Always use `Decimal` (never `float`) for monetary amounts (USD) and prices.
