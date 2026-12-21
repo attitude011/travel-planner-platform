@@ -1,9 +1,10 @@
+from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.data import reset_state
+from app.data import BOOKINGS, IDEMPOTENCY, REFERENCES, load_state, reset_state
 from app.main import app
 
 AUTH = {"Authorization": "Bearer travel-demo-token"}
@@ -301,3 +302,28 @@ def test_reset_clears_bookings(client: TestClient) -> None:
     client.post("/control/reset")
     lookup = client.get("/v1/bookings/by-reference/trip-42-hotel-1", headers=AUTH)
     assert lookup.status_code == 404
+
+
+def test_bookings_survive_restart(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MOCK_STATE_FILE", str(tmp_path / "state.json"))
+    offer = get_hotel(client)
+    created = client.post("/v1/bookings", json=booking_body(offer), headers=key("restart-key"))
+    assert created.status_code == 201
+
+    # A restart drops memory and re-imports state from the file.
+    BOOKINGS.clear()
+    IDEMPOTENCY.clear()
+    REFERENCES.clear()
+    load_state()
+
+    found = client.get("/v1/bookings/by-reference/trip-42-hotel-1", headers=AUTH)
+    assert found.status_code == 200 and found.json()["id"] == created.json()["id"]
+    replay = client.post("/v1/bookings", json=booking_body(offer), headers=key("restart-key"))
+    assert replay.status_code == 200 and replay.json()["id"] == created.json()["id"]
+    other = client.post("/v1/bookings", json=booking_body(offer), headers=key("another-key"))
+    assert other.status_code == 409 and other.json()["code"] == "REFERENCE_CONFLICT"
+
+    client.post("/control/reset")
+    BOOKINGS.clear()
+    load_state()
+    assert client.get("/v1/bookings/by-reference/trip-42-hotel-1", headers=AUTH).status_code == 404

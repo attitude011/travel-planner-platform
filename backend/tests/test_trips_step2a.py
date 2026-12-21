@@ -271,6 +271,17 @@ def test_warnings_and_budget_rounding(client: TestClient) -> None:
     assert budget["remaining_usd"] == "390.00"
 
 
+def test_item_price_is_party_total_and_never_multiplied(client: TestClient) -> None:
+    trip_id = create_trip(client, budget_usd="1000.00")["id"]
+    # 420.00 is the provider's total for a 3-night stay for 2 travelers.
+    detail = client.post(
+        "/trips/" + trip_id + "/itinerary", json=item_body(1, price_usd="420.00"), headers=ORGANIZER
+    ).json()
+    assert detail["itinerary"][0]["price_usd"] == "420.00"
+    assert detail["budget_summary"]["estimated_usd"] == "420.00"
+    assert detail["budget_summary"]["remaining_usd"] == "580.00"
+
+
 # ---------- search proxy ----------
 
 

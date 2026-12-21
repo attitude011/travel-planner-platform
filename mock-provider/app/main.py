@@ -1,7 +1,7 @@
 """Mock travel provider (port 8001), implementing contracts/openAPI.json under /v1.
 
 Run from mock-provider/:  uvicorn app.main:app --port 8001
-Data is in memory (see data.py). /control endpoints are for demos and tests
+Offers and faults are in memory; bookings persist if MOCK_STATE_FILE is set (see data.py). /control endpoints are for demos and tests
 only and are not part of the public contract.
 """
 
@@ -42,6 +42,7 @@ from .data import (
     money_text,
     now_utc,
     reset_state,
+    save_state,
     revision_text,
     to_utc_text,
 )
@@ -269,6 +270,7 @@ def create_booking(
             request_hash=request_hash, booking_id=booking.id
         )
         REFERENCES[(caller, request.clientReference)] = booking.id
+        save_state()
 
         if FAULTS.drop_responses > 0:
             # Booking is committed; the caller just never sees the answer.
@@ -312,6 +314,7 @@ def get_booking(
 def control_reset() -> dict[str, str]:
     with LOCK:
         reset_state()
+        save_state()
     return {"status": "reset"}
 
 
@@ -374,4 +377,5 @@ def control_resolve_booking(bookingId: str, request: ResolveBookingRequest) -> B
         booking.updatedAt = to_utc_text(now_utc())
         if request.status == "failed":
             booking.failure = DECLINED
+        save_state()
         return booking

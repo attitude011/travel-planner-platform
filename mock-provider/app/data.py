@@ -1,7 +1,9 @@
 """Models, sample data, and in-memory state for the mock provider.
 
-Everything lives in process memory: restarting the service (or calling
-POST /control/reset) returns to the fixtures below.
+Offers and fault settings live in process memory and return to the fixtures
+below on restart or POST /control/reset. Accepted bookings and their
+idempotency/reference records are also written to the JSON file named by
+MOCK_STATE_FILE (if set), so they survive a restart.
 
 Fixture locations (matched case-insensitively):
   destinations: Lisbon, Paris, Tokyo, London
@@ -11,6 +13,8 @@ for 24 hours after seeding and for 15 minutes after a refresh.
 Prices are per traveler; the provider multiplies by the party size.
 """
 
+import json
+import os
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
@@ -165,6 +169,46 @@ REFERENCES: dict[tuple[str, str], str] = {}  # (caller, clientReference) -> book
 FAULTS = Faults()
 
 
+def save_state() -> None:
+    """Writes accepted bookings and idempotency/reference records; no-op without MOCK_STATE_FILE."""
+    path = os.environ.get("MOCK_STATE_FILE", "")
+    if path == "":
+        return
+    bookings: list[dict[str, object]] = []
+    for record in BOOKINGS.values():
+        bookings.append(record.model_dump(mode="json"))
+    idempotency: list[dict[str, str]] = []
+    for (caller, key), saved in IDEMPOTENCY.items():
+        idempotency.append(
+            {"caller": caller, "key": key, "request_hash": saved.request_hash, "booking_id": saved.booking_id}
+        )
+    references: list[dict[str, str]] = []
+    for (caller, reference), booking_id in REFERENCES.items():
+        references.append({"caller": caller, "reference": reference, "booking_id": booking_id})
+    state = {"bookings": bookings, "idempotency": idempotency, "references": references}
+    temp_path = path + ".tmp"
+    with open(temp_path, "w") as handle:
+        json.dump(state, handle)
+    os.replace(temp_path, path)  # atomic: a crash never leaves a half-written file
+
+
+def load_state() -> None:
+    path = os.environ.get("MOCK_STATE_FILE", "")
+    if path == "" or not os.path.isfile(path):
+        return
+    with open(path) as handle:
+        state = json.load(handle)
+    for item in state["bookings"]:
+        record = BookingRecord.model_validate(item)
+        BOOKINGS[record.booking.id] = record
+    for item in state["idempotency"]:
+        IDEMPOTENCY[(item["caller"], item["key"])] = IdempotencyRecord(
+            request_hash=item["request_hash"], booking_id=item["booking_id"]
+        )
+    for item in state["references"]:
+        REFERENCES[(item["caller"], item["reference"])] = item["booking_id"]
+
+
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -287,3 +331,4 @@ def reset_state() -> None:
 
 
 reset_state()
+load_state()
